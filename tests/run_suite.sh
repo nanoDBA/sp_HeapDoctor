@@ -95,12 +95,24 @@ SKIP_RE="^[[:space:]]*SKIP ${ID_RE}:"
 # not apply). An id with only a PASS literal has no other branch to take and is
 # excluded -- see the header.
 expected_for() {
-    local f="$1" p_ids f_ids s_ids other
-    p_ids=$(grep -oE "PASS ${ID_RE}:" "$f" 2>/dev/null | sed -E 's/^PASS //; s/:$//' | sort -u)
-    f_ids=$(grep -oE "FAIL ${ID_RE}:" "$f" 2>/dev/null | sed -E 's/^FAIL //; s/:$//' | sort -u)
-    s_ids=$(grep -oE "SKIP ${ID_RE}:" "$f" 2>/dev/null | sed -E 's/^SKIP //; s/:$//' | sort -u)
+    local p_ids f_ids s_ids other
+    p_ids=$(grep -ohE "PASS ${ID_RE}:" "$@" 2>/dev/null | sed -E 's/^PASS //; s/:$//' | sort -u)
+    f_ids=$(grep -ohE "FAIL ${ID_RE}:" "$@" 2>/dev/null | sed -E 's/^FAIL //; s/:$//' | sort -u)
+    s_ids=$(grep -ohE "SKIP ${ID_RE}:" "$@" 2>/dev/null | sed -E 's/^SKIP //; s/:$//' | sort -u)
     other=$(printf '%s\n%s\n' "$f_ids" "$s_ids" | grep -v '^$' | sort -u)
     comm -12 <(printf '%s\n' "$p_ids") <(printf '%s\n' "$other") | grep -c '[^[:space:]]'
+}
+
+find_session_sources() {
+    local test_name="$1" candidate
+    SESSION_SOURCES=("$TESTS_DIR/$test_name.sql")
+    SESSION_SIDECARS=()
+    shopt -s nullglob
+    for candidate in "$TESTS_DIR/$test_name".s[0-9]*.sql; do
+        [[ "$candidate" =~ \.s[0-9]+\.sql$ ]] && SESSION_SIDECARS+=("$candidate")
+    done
+    shopt -u nullglob
+    for candidate in "${SESSION_SIDECARS[@]}"; do SESSION_SOURCES+=("$candidate"); done
 }
 
 # Test files are every tests/*.sql except the shared setup (01_) and the
@@ -110,7 +122,7 @@ TEST_FILES=()
 for _f in "$TESTS_DIR"/*.sql; do
     [ -e "$_f" ] || continue
     _b=$(basename "$_f" .sql)
-    case "$_b" in 01_*|99_*) continue ;; esac
+    case "$_b" in 01_*|99_*|*.s[0-9]*) continue ;; esac
     TEST_FILES+=("$_b")
 done
 
@@ -126,7 +138,8 @@ fi
 if [ "$LIST_ONLY" -eq 1 ]; then
     total=0
     for t in "${TEST_FILES[@]}"; do
-        e=$(expected_for "$TESTS_DIR/$t.sql"); total=$((total + e))
+        find_session_sources "$t"
+        e=$(expected_for "${SESSION_SOURCES[@]}"); total=$((total + e))
         printf '%-40s %3d\n' "$t" "$e"
     done
     printf '%-40s %3d\n' "TOTAL (minimum)" "$total"
@@ -168,6 +181,14 @@ feed() {
     fi
 }
 
+SESSION_CEILING_SECONDS="${HEAPDOCTOR_SESSION_CEILING_SECONDS:-180}"
+
+run_session_source() {
+    local source="$1"
+    feed "$source" | timeout -k 5s "$SESSION_CEILING_SECONDS" \
+        bash -c 'eval "$1" -d HeapDoctorTest' _ "$SQLCMD"
+}
+
 # Check 4a: the instance must be reachable before we start, so an unreachable
 # server is reported as such rather than as 33 empty test files.
 if ! reachable; then
@@ -201,7 +222,10 @@ for t in "${TEST_FILES[@]}"; do
     src="$TESTS_DIR/$t.sql"
     [ -f "$src" ] || { problems+=("$t: file not found"); continue; }
 
-    expected=$(expected_for "$src")
+    find_session_sources "$t"
+    session_sources=("${SESSION_SOURCES[@]}")
+    sidecars=("${SESSION_SIDECARS[@]}")
+    expected=$(expected_for "${session_sources[@]}")
 
     # A .sql file that defines no assertions at all is not a test file -- it is
     # a stray script sharing the directory. Skip it rather than report it as a
@@ -226,7 +250,59 @@ for t in "${TEST_FILES[@]}"; do
         continue
     fi
 
-    out=$(feed "$src" | eval "$SQLCMD" -d HeapDoctorTest 2>&1)
+    session_rc_failure=0
+    if [ "${#sidecars[@]}" -eq 0 ]; then
+        out=$(feed "$src" | eval "$SQLCMD" -d HeapDoctorTest 2>&1)
+    else
+        if ! [[ "$SESSION_CEILING_SECONDS" =~ ^[1-9][0-9]*$ ]]; then
+            out=""
+            problems+=("$t: HEAPDOCTOR_SESSION_CEILING_SECONDS must be a positive integer")
+            session_rc_failure=1
+        elif ! command -v timeout >/dev/null 2>&1; then
+            out=""
+            problems+=("$t: timeout is required to bound multi-session tests")
+            session_rc_failure=1
+        else
+            session_dir=$(mktemp -d) || {
+                out=""
+                problems+=("$t: could not create temporary session output directory")
+                continue
+            }
+            session_pids=()
+            session_logs=()
+            session_labels=("primary")
+            for _sidecar in "${sidecars[@]}"; do session_labels+=("$(basename "$_sidecar")"); done
+            for _idx in "${!session_sources[@]}"; do
+                _log="$session_dir/session_$_idx.log"
+                session_logs+=("$_log")
+                run_session_source "${session_sources[$_idx]}" >"$_log" 2>&1 &
+                session_pids+=("$!")
+            done
+
+            for _idx in "${!session_pids[@]}"; do
+                if wait "${session_pids[$_idx]}"; then
+                    _session_rc=0
+                else
+                    _session_rc=$?
+                fi
+                if [ "$_session_rc" -ne 0 ]; then
+                    session_rc_failure=1
+                    if [ "$_session_rc" -eq 124 ] || [ "$_session_rc" -eq 137 ]; then
+                        problems+=("$t: ${session_labels[$_idx]} exceeded the ${SESSION_CEILING_SECONDS}-second session ceiling")
+                    else
+                        problems+=("$t: ${session_labels[$_idx]} exited with status $_session_rc")
+                    fi
+                fi
+            done
+
+            out=""
+            for _log in "${session_logs[@]}"; do
+                out+="$(cat "$_log")"$'\n'
+                rm -f "$_log"
+            done
+            rmdir "$session_dir" 2>/dev/null || true
+        fi
+    fi
 
     # Exclude the "Review PASS/FAIL results above" style summary lines before counting.
     body=$(printf '%s\n' "$out" | grep -av 'PASS/FAIL')
@@ -249,6 +325,7 @@ for t in "${TEST_FILES[@]}"; do
     [ "$f" -gt 0 ] && problems+=("$t: $f assertion(s) FAILED")
     # Check 3: an unhandled engine error means the file did not run as written.
     [ "$m" -gt 0 ] && problems+=("$t: $m unhandled Msg error(s)")
+    [ "$session_rc_failure" -gt 0 ] && problems+=("$t: one or more SQL sessions did not finish successfully")
 
     printf '%-40s PASS=%-4d FAIL=%-3d SKIP=%-3d Msg=%-3d expected>=%-4d %s\n' \
         "$t" "$p" "$f" "$k" "$m" "$expected" "$status"

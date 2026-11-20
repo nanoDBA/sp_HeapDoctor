@@ -80,6 +80,17 @@ do not leave its failing test in `tests/`.
   as a login with no server or database state permission, so that path must not
   read views that need one.
 
+## Multi-session tests
+
+A test can add `tests/<NN>_test_<id>.s2.sql` and further `.s3.sql` sidecars.  The
+runner starts the primary file and each sidecar in separate SQL connections,
+counts assertions across all of them, and waits for every session before moving
+to the next file.  Coordinate through SQL locks or a signal table; poll with
+short `WAITFOR` intervals and a deadline, never a fixed sleep.  A SQL `Msg`, a
+nonzero session exit, or the 180-second per-session ceiling fails the file.
+`HEAPDOCTOR_SESSION_CEILING_SECONDS` can lower or raise that ceiling when
+invoking the runner directly.
+
 ## House rules for tracked files
 
 - No host names, addresses, local paths, credentials or people's names.
