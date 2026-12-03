@@ -1544,7 +1544,7 @@ TIME ZONES:   CommandLog = local (SYSDATETIME). QS snapshots = UTC (SYSUTCDATETI
         RETURN;
     END
 
-    IF @HeapsInParallel = N'Y' AND (@PlanOnly = 1 OR UPPER(ISNULL(@Execute, N'')) = N'N')
+    IF @HeapsInParallel = N'Y' AND (@PlanOnly = 1 OR @GenerateScript = 1 OR UPPER(ISNULL(@Execute, N'')) = N'N')
     BEGIN
         RAISERROR(N'@HeapsInParallel = ''Y'' requires execution mode (@PlanOnly = 0, or @Execute = ''Y''). Plan-only parallel runs queue work that nothing consumes.', 16, 1);
         RETURN;
@@ -1802,7 +1802,8 @@ TIME ZONES:   CommandLog = local (SYSDATETIME). QS snapshots = UTC (SYSUTCDATETI
     /* Prevents concurrent executions from interfering with each other. */
     /* Uses sp_getapplock with session-scoped exclusive lock. */
     /*-------------------------------------------------------------------------- */
-    DECLARE @lock_result integer = 0;
+    DECLARE @lock_result integer = NULL;
+    DECLARE @disc_lock_result integer = NULL;
     /* Parallel mode (Phase A) skips the session-exclusive applock so multiple workers may run concurrently.
        Leader election + dead-row coordination happens later via dbo.Queue UPDLOCK,HOLDLOCK. */
     IF @HeapsInParallel = N'N'
@@ -1873,6 +1874,9 @@ TIME ZONES:   CommandLog = local (SYSDATETIME). QS snapshots = UTC (SYSUTCDATETI
             RAISERROR(N'WARNING: Bypassing re-entrancy guard via @Force = 1. Ensure no concurrent instance is actually running.', 10, 1) WITH NOWAIT;
         END
     END
+
+    /* This error boundary owns the locks through discovery and queue publication. */
+    BEGIN TRY
 
     /* Initialize obfuscation passphrase (after re-entrancy guard succeeds) */
     IF @obfuscate = 1
@@ -2324,7 +2328,9 @@ TIME ZONES:   CommandLog = local (SYSDATETIME). QS snapshots = UTC (SYSUTCDATETI
 
         IF @queue_id IS NULL
         BEGIN
-            BEGIN TRANSACTION;
+            /* Execution validation rejects caller transactions before the queue is initialized. */
+            BEGIN TRY
+                BEGIN TRANSACTION;
 
             SELECT TOP (1) @queue_id = q.QueueID
             FROM dbo.Queue AS q WITH (UPDLOCK, HOLDLOCK)
@@ -2372,12 +2378,14 @@ TIME ZONES:   CommandLog = local (SYSDATETIME). QS snapshots = UTC (SYSUTCDATETI
                 /* Acquire Discovery applock BEFORE committing dbo.Queue. This holds workers in
                    their Shared-lock wait until the leader has finished populating the queue.
                    Without this, workers race ahead, see an empty queue, and exit immediately. */
-                DECLARE @disc_lock_result integer;
                 EXECUTE @disc_lock_result = sp_getapplock
                     @Resource    = N'sp_HeapDoctor_Discovery',
                     @LockMode    = N'Exclusive',
                     @LockOwner   = N'Session',
                     @LockTimeout = 0;
+
+                IF @disc_lock_result < 0
+                    RAISERROR(N'Could not acquire the discovery lock for parallel initialization.', 16, 1);
 
                 DECLARE @LeaderMsg nvarchar(200) = N'  This session is the LEADER (QueueID = ' + CONVERT(nvarchar(10), @queue_id) + N'). Running discovery...';
                 RAISERROR(@LeaderMsg, 10, 1) WITH NOWAIT;
@@ -2388,7 +2396,13 @@ TIME ZONES:   CommandLog = local (SYSDATETIME). QS snapshots = UTC (SYSUTCDATETI
                 SET @parallel_worker    = 1;
             END
 
-            COMMIT TRANSACTION;
+                COMMIT TRANSACTION;
+            END TRY
+            BEGIN CATCH
+                IF XACT_STATE() <> 0
+                    ROLLBACK TRANSACTION;
+                ;THROW;
+            END CATCH
         END
         ELSE
         BEGIN
@@ -2613,8 +2627,6 @@ TIME ZONES:   CommandLog = local (SYSDATETIME). QS snapshots = UTC (SYSUTCDATETI
     IF @DatabaseCount = 0
     BEGIN
         RAISERROR(N'No databases matched the @Databases pattern.', 16, 1);
-        IF @HeapsInParallel = N'N' EXECUTE sp_releaseapplock @Resource = N'sp_HeapDoctor', @LockOwner = N'Session';
-        RETURN;
     END
 
     SET @Msg = N'Databases:   ' + CONVERT(nvarchar(10), @DatabaseCount) + N' selected';
@@ -2903,16 +2915,12 @@ TIME ZONES:   CommandLog = local (SYSDATETIME). QS snapshots = UTC (SYSUTCDATETI
         IF @RevealKey IS NOT NULL
         BEGIN
             RAISERROR(N'@ResumeRunID and @RevealKey cannot be used together.', 16, 1);
-            IF @HeapsInParallel = N'N' EXECUTE sp_releaseapplock @Resource = N'sp_HeapDoctor', @LockOwner = N'Session';
-            RETURN;
         END
 
         /* CommandLog must exist */
         IF @commandlog_exists = 0
         BEGIN
             RAISERROR(N'@ResumeRunID requires dbo.CommandLog (stores the plan-only scan results).', 16, 1);
-            IF @HeapsInParallel = N'N' EXECUTE sp_releaseapplock @Resource = N'sp_HeapDoctor', @LockOwner = N'Session';
-            RETURN;
         END
 
         /* Look up HEAP_SCAN_SUMMARY by RunID */
@@ -2942,8 +2950,6 @@ TIME ZONES:   CommandLog = local (SYSDATETIME). QS snapshots = UTC (SYSUTCDATETI
                          + N'. Run sp_HeapDoctor with @PlanOnly=1, @LogToTable=''Y'' first.';
                 RAISERROR(@Msg, 16, 1);
             END
-            IF @HeapsInParallel = N'N' EXECUTE sp_releaseapplock @Resource = N'sp_HeapDoctor', @LockOwner = N'Session';
-            RETURN;
         END
 
         /* Version match check */
@@ -2954,16 +2960,12 @@ TIME ZONES:   CommandLog = local (SYSDATETIME). QS snapshots = UTC (SYSUTCDATETI
                      + N' but current proc is v' + @Version
                      + N'. Re-run with @PlanOnly=1 to generate a compatible scan.';
             RAISERROR(@Msg, 16, 1);
-            IF @HeapsInParallel = N'N' EXECUTE sp_releaseapplock @Resource = N'sp_HeapDoctor', @LockOwner = N'Session';
-            RETURN;
         END
 
         /* Block obfuscated summaries (pseudo names stored, real names needed for execution) */
         IF @resume_xml.exist(N'/ScanSummary/ObfuscatedMappingHex[text()]') = 1
         BEGIN
             RAISERROR(N'Cannot resume from an obfuscated plan-only scan. Run without @ObfuscateKey first.', 16, 1);
-            IF @HeapsInParallel = N'N' EXECUTE sp_releaseapplock @Resource = N'sp_HeapDoctor', @LockOwner = N'Session';
-            RETURN;
         END
 
         /* Staleness warning: warn if plan-only scan is > 7 days old */
@@ -4619,8 +4621,6 @@ END
         BEGIN CATCH
             SET @Msg = N'Could not describe @QuickieExecSql: ' + LEFT(ERROR_MESSAGE(), 800);
             RAISERROR(@Msg, 16, 1);
-            IF @HeapsInParallel = N'N' EXECUTE sp_releaseapplock @Resource = N'sp_HeapDoctor', @LockOwner = N'Session';
-            RETURN;
         END CATCH
 
         SELECT
@@ -4643,8 +4643,6 @@ END
                      + ISNULL(N' Reason: ' + LEFT(@QuickieMetaErr, 800), N'')
                      + N' Check that @QuickieExecSql runs standalone and that sp_QuickieStore is installed.';
             RAISERROR(@Msg, 16, 1);
-            IF @HeapsInParallel = N'N' EXECUTE sp_releaseapplock @Resource = N'sp_HeapDoctor', @LockOwner = N'Session';
-            RETURN;
         END
 
         SET @ddl = LEFT(@ddl, DATALENGTH(@ddl) / 2 - 2) + N');';
@@ -4653,8 +4651,6 @@ END
         OR CHARINDEX(QUOTENAME(@QuickieCpuUsColumn), @ddl) = 0
         BEGIN
             RAISERROR(N'Quickie output metadata does not contain required columns. Check @QuickiePlanIdColumn / @QuickieCpuUsColumn.', 16, 1);
-            IF @HeapsInParallel = N'N' EXECUTE sp_releaseapplock @Resource = N'sp_HeapDoctor', @LockOwner = N'Session';
-            RETURN;
         END
 
         DECLARE @QuickieBatch nvarchar(max) =
@@ -5361,7 +5357,10 @@ WHERE ' + QUOTENAME(@QuickiePlanIdColumn) + N' IS NOT NULL;
         SET @Msg = N'Status: ' + @Status + N' - ' + @StatusMessage;
         RAISERROR(@Msg, 10, 1) WITH NOWAIT;
 
-        IF @HeapsInParallel = N'N' EXECUTE sp_releaseapplock @Resource = N'sp_HeapDoctor', @LockOwner = N'Session';
+        IF @disc_lock_result >= 0
+            EXECUTE sys.sp_releaseapplock @Resource = N'sp_HeapDoctor_Discovery', @LockOwner = N'Session';
+        IF @lock_result >= 0
+            EXECUTE sys.sp_releaseapplock @Resource = N'sp_HeapDoctor', @LockOwner = N'Session';
         RETURN;
     END
 
@@ -6698,12 +6697,23 @@ WHERE ' + QUOTENAME(@QuickiePlanIdColumn) + N' IS NOT NULL;
         DECLARE @QueuedCountMsg nvarchar(200) = N'  Parallel mode: queued ' + CONVERT(nvarchar(10), ROWCOUNT_BIG()) + N' target(s) to dbo.QueueHeapRebuild (QueueID = ' + CONVERT(nvarchar(10), @queue_id) + N').';
         RAISERROR(@QueuedCountMsg, 10, 1) WITH NOWAIT;
 
-        /* Discovery + population complete: release the Discovery applock so any waiting workers
-           can proceed into their consumer loop. Leader continues into the consumer loop alongside them. */
-        EXECUTE sp_releaseapplock @Resource = N'sp_HeapDoctor_Discovery', @LockOwner = N'Session';
     END
 
+    /* Discovery and publication are complete.  Let waiting workers enter the consumer loop. */
+    IF @disc_lock_result >= 0
+        EXECUTE sys.sp_releaseapplock @Resource = N'sp_HeapDoctor_Discovery', @LockOwner = N'Session';
+    END TRY
+    BEGIN CATCH
+        IF @disc_lock_result >= 0
+            EXECUTE sys.sp_releaseapplock @Resource = N'sp_HeapDoctor_Discovery', @LockOwner = N'Session';
+        IF @lock_result >= 0
+            EXECUTE sys.sp_releaseapplock @Resource = N'sp_HeapDoctor', @LockOwner = N'Session';
+        ;THROW;
+    END CATCH;
+
 /*#region 21-EXECUTION /* WHILE loop with rebuilds */ */
+    /* Only the serial lock can still be owned in this phase. */
+    BEGIN TRY
     /*-------------------------------------------------------------------------- */
     /* Execute if requested */
     /*-------------------------------------------------------------------------- */
@@ -7905,7 +7915,8 @@ WHERE ' + QUOTENAME(@QuickiePlanIdColumn) + N' IS NOT NULL;
                                     THEN N' (SQL error ' + CONVERT(nvarchar(10), ERROR_NUMBER()) + N').'
                                     ELSE N': ' + LEFT(ERROR_MESSAGE(), 500) + N'.' END
                              + N' Skipping temporal history rebuild.';
-                    RAISERROR(@Msg, 16, 1) WITH NOWAIT;
+                    /* This is a target disposition.  Finish its queue row before continuing. */
+                    RAISERROR(@Msg, 10, 1) WITH NOWAIT;
                     SET @skipped_cnt += 1;
                     INSERT INTO #ExecLog(target_id, database_name, full_name, action, start_time, end_time, succeeded, error_message)
                     VALUES (@tid,
@@ -8701,7 +8712,8 @@ DEALLOCATE fk_child_cursor;';
                                         ELSE N': ' + LEFT(ERROR_MESSAGE(), 500) END
                                  + N'. MANUAL RE-ENABLE REQUIRED. Skipping remaining targets in ['
                                  + CASE WHEN @obfuscate = 1 THEN @pseudo_db ELSE @db END + N'].';
-                        RAISERROR(@Msg, 16, 1) WITH NOWAIT;
+                        /* The rebuild already failed.  Continue to the safety stop and final outcome. */
+                        RAISERROR(@Msg, 10, 1) WITH NOWAIT;
                         /* Do NOT increment @failed_cnt here - outer CATCH already counted this rebuild as failed */
                         /* Skip remaining targets in this database - temporal table is in unsafe state */
                         UPDATE #Targets SET sort_order = -1
@@ -9148,8 +9160,15 @@ DEALLOCATE fk_child_cursor;';
     SET @Msg = N'Status: ' + @Status + N' - ' + @StatusMessage;
     RAISERROR(@Msg, 10, 1) WITH NOWAIT;
 
-    /* Release re-entrancy guard */
-    IF @HeapsInParallel = N'N' EXECUTE sp_releaseapplock @Resource = N'sp_HeapDoctor', @LockOwner = N'Session';
+    END TRY
+    BEGIN CATCH
+        IF @lock_result >= 0
+            EXECUTE sys.sp_releaseapplock @Resource = N'sp_HeapDoctor', @LockOwner = N'Session';
+        ;THROW;
+    END CATCH;
+
+    IF @lock_result >= 0
+        EXECUTE sys.sp_releaseapplock @Resource = N'sp_HeapDoctor', @LockOwner = N'Session';
 
     /* Return non-zero so SQL Agent jobs see failure */
     IF @failed_cnt > 0
