@@ -51,9 +51,11 @@ License:    MIT License
             OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
             SOFTWARE.
 
-Version:    2026.11.20.1 (CalVer: YYYY.MM.DD; same-day patches append .1, .2, etc.)
+Version:    2026.12.03.1 (CalVer: YYYY.MM.DD; same-day patches append .1, .2, etc.)
 
-History:    2026.11.20.1 - Parallel skips close their queue row (#222). Targets left after a
+History:    2026.12.03.1 - Release session application locks on error and preserve
+                          temporal queue outcomes (see #237).
+            2026.11.20.1 - Parallel skips close their queue row (#222). Targets left after a
                           database-wide stop get a recorded outcome and count as skipped
                           (#225). Query Store CPU attribution counts RID Lookups and
                           matches the database name (#231). Queue table creation is
@@ -865,7 +867,7 @@ BEGIN
         RETURN;
     END
 
-    DECLARE @Version nvarchar(20) = N'2026.11.20.1';
+    DECLARE @Version nvarchar(20) = N'2026.12.03.1';
     /* Ranking algorithm version: increment only when the ranking formula changes, not on every proc release. */
     /* v1 = LOG10-normalized weighted (0.4*fetch_rate + 0.4*cpu + 0.2*fwd_pct) * write_penalty. Since 2026.0218. */
     DECLARE @RankingAlgoVersion nvarchar(10) = N'v1';
