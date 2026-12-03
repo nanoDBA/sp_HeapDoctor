@@ -27,7 +27,7 @@ commit that was tested.
 - Do not create environments or run `sqlcmd` by hand to judge a change.  A result
   that the gate did not produce is not evidence.
 - Recent three-version runs took about 17 to 18 minutes for `full` and about
-  4 minutes for a focused `redgreen`.  These times vary by host and test.  Think
+  2 minutes for a focused `redgreen`.  These times vary by host and test.  Think
   before each run; the gate is not for finding typos.
 
 The gate needs a local environment configuration that is not part of this
