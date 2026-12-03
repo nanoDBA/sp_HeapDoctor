@@ -29,6 +29,16 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RIG="$ROOT/tools/rig-use.sh"
 SUITE="$ROOT/tests/run_suite.sh"
 VERSIONS="${GATE_VERSIONS:-2019 2022 2025}"
+seen_versions=" "
+for year in $VERSIONS; do
+    case "$year" in 2019|2022|2025) ;; *) echo 'gate: invalid SQL Server version.' >&2; exit 2 ;; esac
+    if [[ "$seen_versions" == *" $year "* ]]; then
+        echo "gate: duplicate SQL Server version $year." >&2
+        exit 2
+    fi
+    seen_versions+="$year "
+done
+[ "$seen_versions" != " " ] || { echo 'gate: select at least one SQL Server version.' >&2; exit 2; }
 
 usage() { sed -n '3,24p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2; }
 
@@ -51,8 +61,14 @@ COMMIT=$(git -C "$ROOT" rev-parse HEAD) || exit 2
 DIRTY=false
 [ -n "$(git -C "$ROOT" status --porcelain)" ] && DIRTY=true
 
-OUT="${GATE_OUT_DIR:-$HOME/.cache/sp_HeapDoctor-rig/gate}/$(date +%Y%m%d-%H%M%S)-${COMMIT:0:7}"
-mkdir -p "$OUT" || exit 2
+OUT_ROOT="${GATE_OUT_DIR:-$HOME/.cache/sp_HeapDoctor-rig/gate}"
+mkdir -p "$OUT_ROOT" || exit 2
+OUT="$OUT_ROOT/$(date +%Y%m%d-%H%M%S)-${COMMIT:0:7}"
+if ! mkdir "$OUT" 2>/dev/null; then
+    OUT=$(mktemp -d "$OUT.XXXXXX") || exit 2
+fi
+# Cleanup must only see run records created by this invocation.
+export RIG_RUN_STATE_DIR="$OUT/run-state"
 
 BASE_PROC=""
 if [ "$MODE" = redgreen ]; then
@@ -85,8 +101,13 @@ suite() { # <year> <log> <proc or ""> [runner args]
 one_version() {
     local year="$1" ok=1 detail="" t rc log
     if ! bash "$RIG" run-create "$year" --wait > "$OUT/create_$year.log" 2>&1; then
-        bash "$RIG" run-destroy "$year" > "$OUT/destroy_$year.log" 2>&1
-        echo "bad could not create the environment (see create_$year.log)" > "$OUT/verdict_$year"
+        detail="could not create the environment (see create_$year.log)"
+        if [ -f "$RIG_RUN_STATE_DIR/run-$year" ]; then
+            if ! bash "$RIG" run-destroy "$year" > "$OUT/destroy_$year.log" 2>&1; then
+                detail+="; ENVIRONMENT NOT DESTROYED (see destroy_$year.log)"
+            fi
+        fi
+        echo "bad $detail" > "$OUT/verdict_$year"
         return
     fi
 

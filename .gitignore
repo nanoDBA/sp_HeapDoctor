@@ -14,6 +14,8 @@
 # Workflow scripts. These take credentials from the environment and hardcode
 # none, so unlike the test-rig scripts they can be tracked.
 !tools/*.sh
+!tools/summarize_storage_profile.py
+!tools/test-storage-profile.py
 # Documentation. docs/*.md is user-facing (linked from the README); docs/agents/
 # holds the tracker and label config the engineering skills read.
 !docs/
