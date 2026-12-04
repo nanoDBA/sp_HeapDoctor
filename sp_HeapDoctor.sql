@@ -51,9 +51,11 @@ License:    MIT License
             OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
             SOFTWARE.
 
-Version:    2026.12.03.1 (CalVer: YYYY.MM.DD; same-day patches append .1, .2, etc.)
+Version:    2026.12.04.1 (CalVer: YYYY.MM.DD; same-day patches append .1, .2, etc.)
 
-History:    2026.12.03.1 - Release session application locks on error and preserve
+History:    2026.12.04.1 - Report disabled nonclustered indexes and skip rebuilds
+                          unless @AllowDisabledIndexRebuild = 1 (see #239).
+            2026.12.03.1 - Release session application locks on error and preserve
                           temporal queue outcomes (see #237).
             2026.11.20.1 - Parallel skips close their queue row (#222). Targets left after a
                           database-wide stop get a recorded outcome and count as skipped
@@ -834,7 +836,8 @@ CREATE OR ALTER PROCEDURE dbo.sp_HeapDoctor
     @Status                  varchar(10)    = NULL OUTPUT, /* SUCCESS | WARNING | ERROR */
     @StatusMessage           nvarchar(1000) = NULL OUTPUT, /* names the most severe condition, with counts */
     @WaitAtLowPriorityMaxDuration integer = NULL,         /* #235: low-priority lock wait duration in minutes */
-    @WaitAtLowPriorityAbortAfterWait nvarchar(10) = NULL  /* #235: NONE, SELF, or BLOCKERS */
+    @WaitAtLowPriorityAbortAfterWait nvarchar(10) = NULL, /* #235: NONE, SELF, or BLOCKERS */
+    @AllowDisabledIndexRebuild bit = 0 /* #239: opt-in to rebuild heaps with disabled nonclustered indexes */
 )
 /*#endregion 00-HEADER */
 
@@ -867,7 +870,7 @@ BEGIN
         RETURN;
     END
 
-    DECLARE @Version nvarchar(20) = N'2026.12.03.1';
+    DECLARE @Version nvarchar(20) = N'2026.12.04.1';
     /* Ranking algorithm version: increment only when the ranking formula changes, not on every proc release. */
     /* v1 = LOG10-normalized weighted (0.4*fetch_rate + 0.4*cpu + 0.2*fwd_pct) * write_penalty. Since 2026.0218. */
     DECLARE @RankingAlgoVersion nvarchar(10) = N'v1';
@@ -925,6 +928,7 @@ BEGIN
         @CheckPermissionsOnly     = ISNULL(@CheckPermissionsOnly, 0),
         @UpdateStatsAfterRebuild  = ISNULL(@UpdateStatsAfterRebuild, 0),
         @AllowReplicationRebuild  = ISNULL(@AllowReplicationRebuild, 0),
+        @AllowDisabledIndexRebuild = ISNULL(@AllowDisabledIndexRebuild, 0),
         @Force                    = ISNULL(@Force, 0),
         @GenerateScript           = ISNULL(@GenerateScript, 0),
         @IncludeTemporalHistory   = ISNULL(@IncludeTemporalHistory, 0),
@@ -1026,6 +1030,8 @@ COMMON PARAMETERS:
   @CheckPermissionsOnly bit  = 0       Check required permissions for the selected databases and return.
                                         Uses @Databases and @ExcludeDatabases; warns when none match.
   @AllowReplicationRebuild bit = 0    Published heaps skipped unless 1 (replication log flood risk).
+  @AllowDisabledIndexRebuild bit = 0  Heaps with disabled nonclustered indexes are skipped unless 1.
+                                    Rebuilding can re-enable these indexes.
   @Force             bit     = 0       Bypass re-entrancy guard (orphaned applock from KILLed run).
 ', 10, 1) WITH NOWAIT;
 
@@ -2075,6 +2081,8 @@ TIME ZONES:   CommandLog = local (SYSDATETIME). QS snapshots = UTC (SYSUTCDATETI
         SET @invocation_command += N', @UpdateStatsAfterRebuild = 1';
     IF @AllowReplicationRebuild = 1
         SET @invocation_command += N', @AllowReplicationRebuild = 1';
+    IF @AllowDisabledIndexRebuild = 1
+        SET @invocation_command += N', @AllowDisabledIndexRebuild = 1';
     IF @CheckPermissionsOnly = 1
         SET @invocation_command += N', @CheckPermissionsOnly = 1';
     IF @BaselineRebuildMBPerMin IS NOT NULL
@@ -2822,6 +2830,7 @@ TIME ZONES:   CommandLog = local (SYSDATETIME). QS snapshots = UTC (SYSUTCDATETI
         total_cpu_ms             bigint         NULL,
         ranking_basis            varchar(20)    NOT NULL DEFAULT 'FWD_PCT',
         nci_count                integer            NOT NULL DEFAULT 0,
+        disabled_nci_count       integer        NOT NULL DEFAULT 0, /* #239: discovery snapshot only */
         key_source_index         sysname        NULL,
         temp_key_cols            nvarchar(max)  NULL,
         has_lob_columns          bit            NOT NULL DEFAULT 0,
@@ -3819,7 +3828,8 @@ BestKey AS
 ),
 NciCounts AS
 (
-    SELECT object_id, COUNT_BIG(*) AS nci_count
+    SELECT object_id, COUNT_BIG(*) AS nci_count,
+        SUM(CONVERT(integer, is_disabled)) AS disabled_nci_count
     FROM sys.indexes
     WHERE type = 2
     GROUP BY object_id
@@ -3851,6 +3861,7 @@ Ranked AS
             ELSE ''QS_NO_DATA''
         END AS ranking_basis,
         ISNULL(nc.nci_count, 0) AS nci_count,
+        ISNULL(nc.disabled_nci_count, 0) AS disabled_nci_count,
         bk.index_name AS key_source_index,
         bk.key_cols AS temp_key_cols,
         CASE WHEN lt.object_id IS NOT NULL THEN 1 ELSE 0 END AS has_lob_columns,
@@ -3950,7 +3961,7 @@ INSERT INTO #Targets
     partition_count, has_schema_bound_views, has_indexed_views, data_space_name,
     has_fk_references, fk_ref_count,
     page_io_latch_wait_count, page_io_latch_wait_ms,
-    filtered_nci_count,
+    filtered_nci_count, disabled_nci_count,
     is_temporal_history, temporal_parent_schema, temporal_parent_table,
     action_chosen, command_text, ci_drop_command,
     qs_snapshot_time_utc, qs_total_logical_reads, qs_total_physical_reads,
@@ -3971,7 +3982,7 @@ SELECT TOP (ISNULL(@TopN_param, 2147483647))
     r.partition_count, r.has_schema_bound_views, r.has_indexed_views, r.data_space_name,
     r.has_fk_references, r.fk_ref_count,
     r.page_io_latch_wait_count, r.page_io_latch_wait_ms,
-    r.filtered_nci_count,
+    r.filtered_nci_count, r.disabled_nci_count,
     r.is_temporal_history, r.temporal_parent_schema, r.temporal_parent_table,
     /* action_chosen (8I: forced plans prevent CI swap; #83: CDC blocks CI swap; #62: partitioned heaps skip CI swap; #84: temporal history blocks CI swap) */
     CASE
@@ -6070,6 +6081,51 @@ WHERE ' + QUOTENAME(@QuickiePlanIdColumn) + N' IS NOT NULL;
 /*#endregion 18-OBFUSCATION */
 
 /*#region 19-OUTPUT /* Result set SELECT */ */
+    /* #239: Report discovery findings after pseudonyms have been assigned. */
+    IF EXISTS (SELECT 1 FROM #Targets WHERE disabled_nci_count > 0)
+    BEGIN
+        DECLARE @disabled_discovery_db sysname, @disabled_discovery_schema sysname,
+                @disabled_discovery_table sysname, @disabled_discovery_count integer;
+        DECLARE disabled_discovery_cursor CURSOR LOCAL FAST_FORWARD FOR
+            SELECT CASE WHEN @obfuscate = 1 THEN pseudo_database_name ELSE database_name END,
+                   CASE WHEN @obfuscate = 1 THEN pseudo_schema_name ELSE schema_name END,
+                   CASE WHEN @obfuscate = 1 THEN pseudo_table_name ELSE table_name END,
+                   disabled_nci_count
+            FROM #Targets
+            WHERE disabled_nci_count > 0
+            ORDER BY sort_order;
+
+        OPEN disabled_discovery_cursor;
+        FETCH NEXT FROM disabled_discovery_cursor INTO @disabled_discovery_db,
+            @disabled_discovery_schema, @disabled_discovery_table, @disabled_discovery_count;
+        WHILE @@FETCH_STATUS = 0
+        BEGIN
+            SET @Msg = N'WARNING: DISABLED_INDEX_PRESENT ' + QUOTENAME(@disabled_discovery_db)
+                + N'.' + QUOTENAME(@disabled_discovery_schema) + N'.' + QUOTENAME(@disabled_discovery_table)
+                + N' has ' + CONVERT(nvarchar(10), @disabled_discovery_count)
+                + N' disabled nonclustered index(es). A rebuild can re-enable them.';
+            RAISERROR(N'%s', 10, 1, @Msg) WITH NOWAIT;
+
+            IF @commandlog_exists = 1
+            BEGIN
+                INSERT INTO dbo.CommandLog
+                    (DatabaseName, SchemaName, ObjectName, ObjectType, Command, CommandType,
+                     StartTime, EndTime, ErrorMessage, ExtendedInfo)
+                VALUES (@disabled_discovery_db, @disabled_discovery_schema, @disabled_discovery_table,
+                        N'U', N'Disabled nonclustered indexes found during discovery',
+                        N'HEAP_DISABLED_INDEX_DISCOVERY', SYSDATETIME(), SYSDATETIME(),
+                        N'WARNING: DISABLED_INDEX_PRESENT',
+                        (SELECT @RunID AS RunID, @disabled_discovery_count AS DisabledIndexes
+                         FOR XML RAW(N'ExtendedInfo'), ELEMENTS));
+            END;
+
+            FETCH NEXT FROM disabled_discovery_cursor INTO @disabled_discovery_db,
+                @disabled_discovery_schema, @disabled_discovery_table, @disabled_discovery_count;
+        END;
+        CLOSE disabled_discovery_cursor;
+        DEALLOCATE disabled_discovery_cursor;
+    END;
+
     /*-------------------------------------------------------------------------- */
     /* Output: target list + commands (single result set for INSERT...EXECUTE compatibility) */
     /* Workers in parallel mode have an empty #Targets (they skipped discovery), */
@@ -7840,6 +7896,82 @@ WHERE ' + QUOTENAME(@QuickiePlanIdColumn) + N' IS NOT NULL;
                              + COALESCE(N' WITH (MAXDOP = ' + CONVERT(nvarchar(10), @Maxdop) + N')', N'') + N';';
                 END
             END
+
+            /*
+            #239: Serial, resumed and parallel targets use this catalog check before rebuild DDL.
+            The discovery count is advisory.  The recheck and the DDL are separate operations.
+            */
+            DECLARE @disabled_index_count bigint = NULL, @disabled_index_check_error integer = NULL;
+            BEGIN TRY
+                SET @verify_sql = N'SELECT @disabled_count = disabled.index_count
+                    FROM ' + QUOTENAME(@db) + N'.sys.tables AS t
+                    INNER JOIN ' + QUOTENAME(@db) + N'.sys.schemas AS s ON s.schema_id = t.schema_id
+                    CROSS APPLY
+                    (
+                        SELECT COUNT_BIG(*) AS index_count
+                        FROM ' + QUOTENAME(@db) + N'.sys.indexes AS i
+                        WHERE i.object_id = t.object_id AND i.type = 2 AND i.is_disabled = 1
+                    ) AS disabled
+                    WHERE s.name = @schema_name AND t.name = @table_name;';
+                EXECUTE sys.sp_executesql @verify_sql,
+                    N'@schema_name sysname, @table_name sysname, @disabled_count bigint OUTPUT',
+                    @schema_name = @schema, @table_name = @tbl, @disabled_count = @disabled_index_count OUTPUT;
+            END TRY
+            BEGIN CATCH
+                SET @disabled_index_count = NULL;
+                SET @disabled_index_check_error = ERROR_NUMBER();
+            END CATCH;
+
+            /* No catalog row leaves the count NULL.  Treat it as an incomplete check. */
+            IF @disabled_index_count IS NULL OR @disabled_index_count > 0
+            BEGIN
+                DECLARE @disabled_index_reason nvarchar(80) =
+                    CASE WHEN @disabled_index_count IS NULL THEN N'SKIPPED: DISABLED_INDEX_CHECK_FAILED'
+                         WHEN @AllowDisabledIndexRebuild = 0 THEN N'SKIPPED: DISABLED_INDEX_PRESENT'
+                         ELSE N'WARNING: DISABLED_INDEX_REBUILD_OPT_IN' END;
+                DECLARE @disabled_index_time datetime2(7) = SYSDATETIME();
+                SET @Msg = @disabled_index_reason + N' ' + @display_full
+                    + CASE WHEN @disabled_index_check_error IS NOT NULL
+                           THEN N' (SQL error ' + CONVERT(nvarchar(10), @disabled_index_check_error) + N').'
+                           WHEN @disabled_index_count IS NULL THEN N'. Target could not be resolved in the catalog.'
+                           WHEN @AllowDisabledIndexRebuild = 1 THEN N'. Rebuilding can re-enable disabled indexes.'
+                           ELSE N'. Use @AllowDisabledIndexRebuild = 1 to proceed.' END;
+                RAISERROR(N'%s', 10, 1, @Msg) WITH NOWAIT;
+
+                IF @commandlog_exists = 1
+                BEGIN
+                    INSERT INTO dbo.CommandLog
+                        (DatabaseName, SchemaName, ObjectName, ObjectType, Command, CommandType,
+                         StartTime, EndTime, ErrorNumber, ErrorMessage, ExtendedInfo)
+                    VALUES (CASE WHEN @obfuscate = 1 THEN @pseudo_db ELSE @db END,
+                            CASE WHEN @obfuscate = 1 THEN @pseudo_schema ELSE @schema END,
+                            CASE WHEN @obfuscate = 1 THEN @pseudo_tbl ELSE @tbl END,
+                            N'U', N'Disabled index catalog check', N'HEAP_DISABLED_INDEX_CHECK',
+                            @disabled_index_time, @disabled_index_time, @disabled_index_check_error,
+                            @disabled_index_reason,
+                            (SELECT @RunID AS RunID, @disabled_index_count AS DisabledIndexes
+                             FOR XML RAW(N'ExtendedInfo'), ELEMENTS));
+                END;
+
+                IF @AllowDisabledIndexRebuild = 0 OR @disabled_index_count IS NULL
+                BEGIN
+                    SET @skipped_cnt += 1;
+                    INSERT INTO #ExecLog(target_id, database_name, full_name, action, start_time, end_time,
+                                         succeeded, error_number, error_message)
+                    VALUES (@tid, CASE WHEN @obfuscate = 1 THEN @pseudo_db ELSE @db END,
+                        @display_full, @action, @disabled_index_time, @disabled_index_time, NULL,
+                        @disabled_index_check_error, @disabled_index_reason);
+
+                    IF @HeapsInParallel = N'Y'
+                    BEGIN
+                        UPDATE dbo.QueueHeapRebuild
+                        SET TableEndTime = @disabled_index_time, Status = N'SKIPPED',
+                            ErrorMessage = @disabled_index_reason
+                        WHERE QueueID = @queue_id AND DatabaseName = @db AND SchemaName = @schema AND TableName = @tbl;
+                    END;
+                    CONTINUE;
+                END;
+            END;
 
             /*
             #84: Temporal history table - disable SYSTEM_VERSIONING on parent before rebuild.
