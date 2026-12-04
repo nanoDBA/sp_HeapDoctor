@@ -448,6 +448,7 @@ Current `sp_QuickieStore` parameter names are `@top`, `@sort_order`, and `@forma
 | `@ResumeRunID` | `NULL` | Load targets from a prior `@PlanOnly=1` HEAP_SCAN_SUMMARY.  Skips discovery and QS analysis.  Requires `@LogToTable='Y'` on the original run |
 | `@Force` | `0` | Bypass orphaned applock from KILLed sessions.  Use when prior run was killed and the re-entrancy guard blocks new runs |
 | `@AllowReplicationRebuild` | `0` | Allow published heap rebuilds (shows estimated replication events).  Heaps with `replication_hint` are skipped by default |
+| `@AllowDisabledIndexRebuild` | `0` | Allow a rebuild that can re-enable disabled nonclustered rowstore indexes.  Heaps with these indexes are skipped by default |
 | `@CheckPermissionsOnly` | `0` | Check permissions (ALTER TRACE, VIEW DATABASE STATE, ALTER, CommandLog INSERT) for selected databases and return without executing. Uses `@Databases` and `@ExcludeDatabases`; warns if none match |
 | `@HeapsInParallel` | `'N'` | `'Y'` = queue-based parallel rebuilds across sessions. Queue rows are claimed atomically; workers retry when remaining unclaimed rows are temporarily locked and reclaim a dead worker's row after its session ends. Requires Ola Hallengren's `dbo.Queue`; `dbo.QueueHeapRebuild` is created automatically. Sessions with the same parameters join an active queue. A completed invocation starts a fresh queue on the next run. Incompatible with `@PlanOnly = 1` |
 
@@ -776,6 +777,22 @@ During execution, the proc checks for conditions that may affect rebuild perform
 - **Deprecation advisory** - `sp_trace_generateevent` wrapped in TRY/CATCH on SQL 2022+ (deprecated but still functional)
 - **CommandLog schema validation** - auto-disables logging when the CommandLog table schema is incompatible (prevents cryptic INSERT errors on old Ola Hallengren schema versions)
 - **Re-entrancy guard** - if another sp_HeapDoctor session is already running, the proc exits immediately with a warning rather than running concurrently.  Uses `sp_getapplock` with session scope.  `@Force = 1` bypasses an orphaned applock from a KILLed session
+
+### Disabled nonclustered indexes
+
+Discovery reports selected heaps with disabled nonclustered rowstore indexes.  The procedure
+checks the catalog again before rebuild DDL in serial, resumed, and parallel execution.
+By default it records `SKIPPED: DISABLED_INDEX_PRESENT` and leaves the indexes disabled.
+A parallel target gets a terminal `SKIPPED` queue row.
+
+Set `@AllowDisabledIndexRebuild = 1` only when the rebuild may re-enable those indexes.
+With CommandLog enabled, `HEAP_DISABLED_INDEX_DISCOVERY` records discovery findings.
+`HEAP_DISABLED_INDEX_CHECK` records an execution skip or opt-in advisory and shares the
+execution RunID with the invocation recorded by `HEAP_REBUILD_START`.
+
+The catalog recheck and rebuild DDL are separate operations.  Another session can change
+an index between them.  When running commands from a plan manually, check the index
+state before executing them.
 
 ## CI Swap Technique
 

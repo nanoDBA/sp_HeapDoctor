@@ -52,6 +52,7 @@ EXEC dbo.sp_HeapDoctor
     @PlanOnly = 0,
     @LogToTable = N'Y',
     @HeapsInParallel = N'Y',
+    @AllowDisabledIndexRebuild = 1, /* Exercise the disabled key fallback after opting in. */
     @IncludeHealthyHeaps = 1,
     @MinPages = 10,
     @MinForwardedPct = 0,
