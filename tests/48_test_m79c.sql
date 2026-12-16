@@ -651,10 +651,11 @@ DROP TABLE dbo.M79CTemporalHistory;
 DROP TABLE dbo.M79CPlanOutput;
 DROP TABLE dbo.M79CFailureOutput;
 DROP TABLE dbo.M79CTemporalOutput;
-DBCC SHRINKFILE (N'M79CPrivateGroupFile', EMPTYFILE);
-ALTER DATABASE HeapDoctorTest REMOVE FILE M79CPrivateGroupFile;
-DBCC SHRINKFILE (N'M79CPrivateGroupFile2', 1);
-ALTER DATABASE HeapDoctorTest REMOVE FILE M79CPrivateGroupFile2;
-ALTER DATABASE HeapDoctorTest REMOVE FILEGROUP M79CTestHeap;
+/*
+The extra filegroup and its files are left in place on purpose: setup drops the
+whole database before every test file.  Emptying a file here races SQL Server's
+deferred drop of heaps that were rebuilt online, and fails with error 2555 when
+it gets there first.
+*/
 GO
 /*#endregion*/
