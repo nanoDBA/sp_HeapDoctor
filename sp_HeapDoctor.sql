@@ -51,9 +51,14 @@ License:    MIT License
             OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
             SOFTWARE.
 
-Version:    2026.12.04.1 (CalVer: YYYY.MM.DD; same-day patches append .1, .2, etc.)
+Version:    2026.12.16.1 (CalVer: YYYY.MM.DD; same-day patches append .1, .2, etc.)
 
-History:    2026.12.04.1 - Report disabled nonclustered indexes and skip rebuilds
+History:    2026.12.16.1 - A heap with zero rows no longer fails discovery with error 515
+                          (@IncludeHealthyHeaps = 1). A heap that cannot be scanned is
+                          named, skipped and counted as a scan error instead of losing
+                          the whole database. Each discovery batch reads only its own
+                          heaps, so @MaxRunSeconds can bound the scan.
+            2026.12.04.1 - Report disabled nonclustered indexes and skip rebuilds
                           unless @AllowDisabledIndexRebuild = 1 (see #239).
             2026.12.03.1 - Release session application locks on error and preserve
                           temporal queue outcomes (see #237).
@@ -870,7 +875,7 @@ BEGIN
         RETURN;
     END
 
-    DECLARE @Version nvarchar(20) = N'2026.12.04.1';
+    DECLARE @Version nvarchar(20) = N'2026.12.16.1';
     /* Ranking algorithm version: increment only when the ranking formula changes, not on every proc release. */
     /* v1 = LOG10-normalized weighted (0.4*fetch_rate + 0.4*cpu + 0.2*fwd_pct) * write_penalty. Since 2026.0218. */
     DECLARE @RankingAlgoVersion nvarchar(10) = N'v1';
@@ -3198,6 +3203,7 @@ TIME ZONES:   CommandLog = local (SYSDATETIME). QS snapshots = UTC (SYSUTCDATETI
         @heaps_filtered      integer = 0,   /* #198/#203: heaps dropped by @MinForwardedPct, all databases */
         @heaps_filtered_db   integer = 0,   /* per-database, reset before each scan */
         @scan_truncated_db   bit     = 0,   /* #200: this database's scan hit @MaxRunSeconds */
+        @heap_scan_errors_db integer = 0,   /* heaps skipped in this database because their scan failed */
         @scans_truncated     integer = 0,   /* #200: databases scanned only partially */
         @scan_phase_start    datetime2(3) = SYSDATETIME();
 
@@ -3244,6 +3250,7 @@ TIME ZONES:   CommandLog = local (SYSDATETIME). QS snapshots = UTC (SYSUTCDATETI
         SET @db_scan_start = SYSDATETIME();
         SET @heaps_filtered_db = 0;   /* #198: reset so a failed scan cannot carry a stale count */
         SET @scan_truncated_db = 0;   /* #200: likewise for the truncation flag */
+        SET @heap_scan_errors_db = 0;
         SET @db_pre_target_count = (SELECT COUNT_BIG(*) FROM #Targets);
 
         /*
@@ -3450,13 +3457,32 @@ kind of database that motivated this.
 DECLARE @scan_batch integer = 200;
 DECLARE @scan_more bit = 1;
 
+/*
+One heap that cannot be scanned must not cost the whole database. When a batch
+fails, its heaps are retried one at a time: the heap responsible is named,
+skipped and counted, and the rest are kept. The caller treats any skipped heap
+as a scan error, so the result still announces itself as partial.
+
+Not isolated, by design: a lock timeout (1222), which keeps its own BLOCKED
+report and would otherwise wait once per heap; anything above severity 16; and
+a database where heap after heap fails, which is a database problem.
+*/
+DECLARE @scan_batch_now integer = @scan_batch;
+DECLARE @isolate_left integer = 0;
+DECLARE @max_heap_errors integer = 10;
+DECLARE @batch_failed bit = 0;
+DECLARE @heap_err_no integer;
+DECLARE @heap_err_msg nvarchar(1000);
+
+SET @HeapScanErrors_param = 0;
+
 WHILE @scan_more = 1
 BEGIN
     IF OBJECT_ID(N''tempdb..#ScanBatch'') IS NOT NULL DROP TABLE #ScanBatch;
     CREATE TABLE #ScanBatch (object_id integer NOT NULL PRIMARY KEY);
 
     INSERT INTO #ScanBatch (object_id)
-    SELECT TOP (@scan_batch) ho.object_id
+    SELECT TOP (@scan_batch_now) ho.object_id
     FROM   #HeapObjects AS ho
     WHERE  ho.scanned = 0
     ORDER BY ho.object_id;
@@ -3467,6 +3493,9 @@ BEGIN
         BREAK;
     END
 
+    SET @batch_failed = 0;
+
+BEGIN TRY
 INSERT INTO #Heaps (object_id, schema_name, table_name, page_count, record_count, forwarded_record_count, forwarded_pct, avg_page_space_pct, avg_frag_pct, ghost_record_count, forwarded_fetch_count, user_seeks, user_scans, user_lookups, user_updates, heap_compression, replication_hint, lock_escalation, partition_count, has_schema_bound_views, has_indexed_views, data_space_name, has_fk_references, fk_ref_count, page_io_latch_wait_count, page_io_latch_wait_ms)
 SELECT
     ho.object_id,
@@ -3475,7 +3504,22 @@ SELECT
     ips.page_count,
     ips.record_count,
     ips.forwarded_record_count,
-    CONVERT(decimal(6,2), 100.0 * ips.forwarded_record_count / NULLIF(ips.record_count,0)),
+    /*
+    A heap with zero rows (emptied, pages still allocated) has no forwarded
+    percentage. It used to yield NULL here, fail the NOT NULL column with error
+    515, and take every other heap in the database down with it. Report 0.
+    The cap stops an implausible SAMPLED estimate from overflowing decimal(6,2).
+    */
+    CONVERT(decimal(6,2),
+        CASE
+            WHEN ips.record_count > 0 AND ips.forwarded_record_count > 0
+            THEN CASE
+                     WHEN 100.0 * ips.forwarded_record_count / ips.record_count > 9999.99
+                     THEN 9999.99
+                     ELSE 100.0 * ips.forwarded_record_count / ips.record_count
+                 END
+            ELSE 0
+        END),
     CONVERT(decimal(5,2), ips.avg_page_space_used_in_percent),
     CONVERT(decimal(5,2), ips.avg_fragmentation_in_percent),
     ips.ghost_record_count,
@@ -3509,8 +3553,15 @@ SELECT
     /* #22: IO latch wait stats from operational stats */
     os.page_io_latch_wait_count,
     os.page_io_latch_wait_in_ms
-FROM #HeapObjects ho
-JOIN #ScanBatch sb ON sb.object_id = ho.object_id   /* #200: this batch only */
+FROM #ScanBatch sb   /* #200: this batch only */
+JOIN #HeapObjects ho ON ho.object_id = sb.object_id
+/*
+The two DMV applies below take sb.object_id, not ho.object_id, on purpose.
+Correlated to #HeapObjects, the optimizer applied the DMV to EVERY heap and only
+then joined the batch (FORCE ORDER does not stop it): each batch re-scanned the
+whole database, @MaxRunSeconds could not bound the scan, and a single-heap retry
+still failed on some other heap. Correlated to the batch, only its heaps are read.
+*/
 CROSS APPLY (
     /* Aggregate per-partition rows for partitioned heaps. */
     /* dm_db_index_physical_stats returns one row per partition when partition_number=NULL. */
@@ -3528,13 +3579,13 @@ CROSS APPLY (
             / NULLIF(SUM(CASE WHEN alloc_unit_type_desc = N''IN_ROW_DATA'' THEN page_count END), 0)
             AS avg_fragmentation_in_percent,
         SUM(CASE WHEN alloc_unit_type_desc = N''IN_ROW_DATA'' THEN ghost_record_count ELSE 0 END) AS ghost_record_count
-    FROM sys.dm_db_index_physical_stats(DB_ID(), ho.object_id, 0, NULL, @ScanMode_param)
+    FROM sys.dm_db_index_physical_stats(DB_ID(), sb.object_id, 0, NULL, @ScanMode_param)
 ) ips
 OUTER APPLY (
     SELECT SUM(forwarded_fetch_count) AS forwarded_fetch_count,
            SUM(page_io_latch_wait_count) AS page_io_latch_wait_count,
            SUM(page_io_latch_wait_in_ms) AS page_io_latch_wait_in_ms
-    FROM sys.dm_db_index_operational_stats(DB_ID(), ho.object_id, 0, NULL)
+    FROM sys.dm_db_index_operational_stats(DB_ID(), sb.object_id, 0, NULL)
 ) os
 OUTER APPLY (
     SELECT user_seeks, user_scans, user_lookups, user_updates
@@ -3597,11 +3648,51 @@ OUTER APPLY (
 WHERE (@IncludeHealthyHeaps_param = 1 OR ips.forwarded_record_count > 0)
   AND ips.page_count >= @MinPages_param
   AND (@MaxPages_param IS NULL OR ips.page_count <= @MaxPages_param);
+END TRY
+BEGIN CATCH
+    IF ERROR_NUMBER() = 1222
+       OR ERROR_SEVERITY() > 16
+       OR (@scan_batch_now = 1 AND @HeapScanErrors_param >= @max_heap_errors)
+    BEGIN
+        ;THROW;
+    END
+
+    SET @batch_failed = 1;
+    SET @heap_err_no = ERROR_NUMBER();
+    SET @heap_err_msg = LEFT(ERROR_MESSAGE(), 1000);
+END CATCH
+
+    IF @batch_failed = 1 AND @scan_batch_now > 1
+    BEGIN
+        /* Retry this batch one heap at a time to find the heap responsible. */
+        SELECT @isolate_left = COUNT_BIG(*) FROM #ScanBatch;
+        SET @scan_batch_now = 1;
+        CONTINUE;
+    END
+
+    IF @batch_failed = 1
+    BEGIN
+        SET @HeapScanErrors_param += 1;
+
+        SELECT @Msg_inner = N''  SKIPPED '' + QUOTENAME(ho.schema_name) + N''.'' + QUOTENAME(ho.table_name)
+                          + N'': error '' + CONVERT(nvarchar(10), @heap_err_no) + N'' - '' + @heap_err_msg
+                          + N''  This heap could not be scanned and is missing from the results.''
+        FROM   #HeapObjects AS ho
+        JOIN   #ScanBatch   AS sb ON sb.object_id = ho.object_id;
+
+        RAISERROR(N''%s'', 10, 1, @Msg_inner) WITH NOWAIT;
+    END
 
     UPDATE ho
     SET    ho.scanned = 1
     FROM   #HeapObjects AS ho
     JOIN   #ScanBatch   AS sb ON sb.object_id = ho.object_id;
+
+    IF @isolate_left > 0
+    BEGIN
+        SET @isolate_left -= 1;
+        IF @isolate_left = 0 SET @scan_batch_now = @scan_batch;
+    END
 
     /*
     #200: the time check that makes @MaxRunSeconds mean something during
@@ -4430,7 +4521,8 @@ END
                   @ScanMode_param nvarchar(20), @LockTimeoutMs_param integer,
                   @BelowThreshold_param integer OUTPUT,
                   @MaxRunSeconds_param integer, @RunStart_param datetime2(3),
-                  @ScanTruncated_param bit OUTPUT',
+                  @ScanTruncated_param bit OUTPUT,
+                  @HeapScanErrors_param integer OUTPUT',
                 @MinPages_param = @MinPages,
                 @MaxPages_param = @MaxPages,
                 @MinForwardedPct_param = @MinForwardedPct,
@@ -4451,7 +4543,8 @@ END
                 @BelowThreshold_param = @heaps_filtered_db OUTPUT,
                 @MaxRunSeconds_param = @MaxRunSeconds,
                 @RunStart_param = @scan_phase_start,
-                @ScanTruncated_param = @scan_truncated_db OUTPUT;
+                @ScanTruncated_param = @scan_truncated_db OUTPUT,
+                @HeapScanErrors_param = @heap_scan_errors_db OUTPUT;
         END TRY
         BEGIN CATCH
             SET @discovery_errors += 1;
@@ -4482,6 +4575,14 @@ END
 
         SET @heaps_filtered += ISNULL(@heaps_filtered_db, 0);
         IF ISNULL(@scan_truncated_db, 0) = 1 SET @scans_truncated += 1;
+
+        /*
+        A database that lost individual heaps is a database with scan errors:
+        its target list is a subset, and the same warnings must fire. When the
+        whole scan threw instead, the CATCH above already counted it and the
+        OUTPUT value never came back, so this cannot count it twice.
+        */
+        IF ISNULL(@heap_scan_errors_db, 0) > 0 SET @discovery_errors += 1;
 
         /* Set sort_order = target_id for newly inserted rows */
         UPDATE #Targets SET sort_order = target_id WHERE sort_order = 0;
