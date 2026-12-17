@@ -131,6 +131,20 @@ quietly doing something else -- a partial result is always reported as partial.
 sqlcmd -S YourServer -d master -i sp_HeapDoctor.sql
 ```
 
+### Amazon RDS for SQL Server
+
+Install into a user database, because the RDS master user is not a sysadmin:
+
+```sql
+sqlcmd -S YourInstance -d YourUtilityDatabase -U YourMasterUser -i sp_HeapDoctor.sql
+```
+
+Create `dbo.CommandLog` in that same database if you want logging.  Always pass `@Databases`:
+when it is `NULL`, a copy in a user database scans the database it is installed in, not the
+one you call it from.  The script marks the procedure as a system object only when the login
+is a sysadmin, so that step is skipped on RDS.  The internal `rdsadmin` database is never
+scanned.
+
 ## Quick Start
 
 ```sql

@@ -51,9 +51,12 @@ License:    MIT License
             OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
             SOFTWARE.
 
-Version:    2026.12.16.1 (CalVer: YYYY.MM.DD; same-day patches append .1, .2, etc.)
+Version:    2026.12.16.2 (CalVer: YYYY.MM.DD; same-day patches append .1, .2, etc.)
 
-History:    2026.12.16.1 - A heap with zero rows no longer fails discovery with error 515
+History:    2026.12.16.2 - Amazon RDS: the install script no longer fails with error 229
+                          for a login without sysadmin, and the internal rdsadmin
+                          database is never scanned.
+            2026.12.16.1 - A heap with zero rows no longer fails discovery with error 515
                           (@IncludeHealthyHeaps = 1). A heap that cannot be scanned is
                           named, skipped and counted as a scan error instead of losing
                           the whole database. Each discovery batch reads only its own
@@ -875,7 +878,7 @@ BEGIN
         RETURN;
     END
 
-    DECLARE @Version nvarchar(20) = N'2026.12.16.1';
+    DECLARE @Version nvarchar(20) = N'2026.12.16.2';
     /* Ranking algorithm version: increment only when the ranking formula changes, not on every proc release. */
     /* v1 = LOG10-normalized weighted (0.4*fetch_rate + 0.4*cpu + 0.2*fwd_pct) * write_penalty. Since 2026.0218. */
     DECLARE @RankingAlgoVersion nvarchar(10) = N'v1';
@@ -1700,7 +1703,7 @@ TIME ZONES:   CommandLog = local (SYSDATETIME). QS snapshots = UTC (SYSUTCDATETI
                 SELECT d.name
                 FROM sys.databases AS d
                 WHERE d.state_desc = N'ONLINE'
-                  AND d.name <> N'tempdb'
+                  AND d.name NOT IN (N'tempdb', N'rdsadmin')   /* same exclusions as the scan */
                   AND HAS_DBACCESS(d.name) = 1
                   AND d.source_database_id IS NULL
                   AND d.is_read_only = 0
@@ -2596,7 +2599,7 @@ TIME ZONES:   CommandLog = local (SYSDATETIME). QS snapshots = UTC (SYSUTCDATETI
         0, /* Selected */
         0 /* Completed */
     FROM sys.databases AS d
-    WHERE d.name <> N'tempdb'
+    WHERE d.name NOT IN (N'tempdb', N'rdsadmin')   /* rdsadmin is internal to Amazon RDS */
     AND   d.source_database_id IS NULL
     AND   d.state = 0
     AND   d.is_read_only = 0
@@ -9411,6 +9414,14 @@ DEALLOCATE fk_child_cursor;';
 END
 GO
 
-EXECUTE sp_MS_marksystemobject 'sp_HeapDoctor';
+/*
+Installed in master, the procedure must be marked as a system object, or its catalog
+lookups resolve to master instead of the caller's database.  Marking needs sysadmin.
+Amazon RDS never grants sysadmin, and there the procedure is installed in a user
+database, where marking serves no purpose.  Calling it there would fail the install
+with error 229 after the procedure was already created.
+*/
+IF IS_SRVROLEMEMBER(N'sysadmin') = 1
+    EXECUTE sys.sp_MS_marksystemobject N'sp_HeapDoctor';
 GO
 /*#endregion 22-CLEANUP */
