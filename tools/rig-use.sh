@@ -24,7 +24,7 @@
 # "sp_HeapDoctor-<run id>", and the control script deletes only the container and
 # volume that carry that run id.
 #
-# The sqlcmd verb is what the test scripts connect through.  From the repo root:
+# The sqlcmd verbs pin the server and credentials.  From the repo root:
 #
 #   HEAPDOCTOR_SQLCMD='bash tools/rig-use.sh sqlcmd 2022' bash tests/run_suite.sh
 #
@@ -80,6 +80,7 @@ usage() {
 # silently become part of a host name.
 ENV_FILE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/rig.local.env"
 _host="${RIG_SSH_HOST:-}"; _control="${RIG_CONTROL:-}"; _pattern="${RIG_CONTAINER_PATTERN:-}"
+_run_state_dir="${RIG_RUN_STATE_DIR:-}"
 if [ -f "$ENV_FILE" ]; then
     # shellcheck disable=SC1090
     source <(tr -d '\r' < "$ENV_FILE")
@@ -159,15 +160,43 @@ acquire_lease() {
     exit 2
 }
 
+# Translate only workload switches.  Attach values to their switches so a
+# value beginning with a dash cannot be interpreted as a different switch.
+# Keep this independent of the lease and usable with no arguments on Bash 4.3.
+sqlcmd_quoted_args() {
+    local arg
+    while [ "$#" -gt 0 ]; do
+        arg="$1"
+        shift
+        case "$arg" in
+            -b|-C|-e|-I|-u|-W|-x) ;;
+            -d|-h|-i|-l|-m|-Q|-q|-r|-s|-t|-V|-w|-y|-Y)
+                if [ "$#" -eq 0 ] || [ -z "$1" ]; then
+                    echo "rig-use: sqlcmd option $arg requires a value." >&2
+                    return 2
+                fi
+                arg+="$1"
+                shift
+                ;;
+            -d?*|-h?*|-i?*|-l?*|-m?*|-Q?*|-q?*|-r[01]|-s?*|-t?*|-V?*|-w?*|-y?*|-Y?*) ;;
+            *)
+                echo 'rig-use: unsupported sqlcmd option. The test instance and credentials are fixed.' >&2
+                return 2
+                ;;
+        esac
+        printf ' %q' "$arg"
+    done
+}
+
 # Runs sqlcmd inside the container, in one remote call that first confirms we
 # hold an unexpired lease.  stdin passes through, so scripts can be piped in.
 run_sqlcmd() {
-    local year="$1" container ctl args="" arg
+    local year="$1" container ctl args
     shift
+    args=$(sqlcmd_quoted_args "$@") || return $?
     # shellcheck disable=SC2059
     container=$(printf "$RIG_CONTAINER_PATTERN" "$year")
     ctl=$(printf '%q' "$RIG_CONTROL")
-    for arg in "$@"; do args+=" $(printf '%q' "$arg")"; done
 
     ssh "${SSH_OPTS[@]}" "$RIG_SSH_HOST" "
 lease=\$($ctl lock status </dev/null)
@@ -188,7 +217,7 @@ exec docker exec -i -e SQLCMDPASSWORD $(printf '%q' "$container") $SQLCMD_PATH -
 # The run id and container name of each run this machine created are kept
 # outside the repo, one file per version, so a later call (or a later session)
 # can find and destroy it.
-RUN_STATE_DIR="${RIG_RUN_STATE_DIR:-$HOME/.cache/sp_HeapDoctor-rig}"
+RUN_STATE_DIR="${_run_state_dir:-${RIG_RUN_STATE_DIR:-$HOME/.cache/sp_HeapDoctor-rig}}"
 RUN_LEASE_MINUTES=180
 
 run_state_file() { echo "$RUN_STATE_DIR/run-$1"; }
@@ -211,11 +240,11 @@ load_run() {
 
 # Same contract as run_sqlcmd, against a run's own container and its own lease.
 run_sqlcmd_fresh() {
-    local year="$1" ctl args="" arg
+    local year="$1" ctl args
     shift
+    args=$(sqlcmd_quoted_args "$@") || return $?
     load_run "$year"
     ctl=$(printf '%q' "$RIG_CONTROL")
-    for arg in "$@"; do args+=" $(printf '%q' "$arg")"; done
 
     ssh "${SSH_OPTS[@]}" "$RIG_SSH_HOST" "
 lease=\$($ctl lock status </dev/null | grep -F 'held by $RUN_OWNER, version=$year, ')
